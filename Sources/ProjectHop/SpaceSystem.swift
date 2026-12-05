@@ -212,7 +212,7 @@ final class SpaceSystem {
         return false
     }
 
-    func waitForSpaceTransition(to space: DesktopSpace) async -> Bool {
+    func waitForSpaceTransition(to space: DesktopSpace, idleTimeout: Duration = .milliseconds(650)) async -> Bool {
         guard let connection else { return false }
         let clock = ContinuousClock()
         let started = clock.now
@@ -227,7 +227,7 @@ final class SpaceSystem {
                 transitionLog.notice("Space \(space.windowServerID, privacy: .public) reached (animation: \(sawAnimation, privacy: .public))")
                 return true
             }
-            if elapsed >= .seconds(2) || (!sawAnimation && elapsed >= .milliseconds(650)) { break }
+            if elapsed >= .seconds(2) || (!sawAnimation && elapsed >= max(grace, idleTimeout)) { break }
             try? await Task.sleep(for: .milliseconds(20))
         }
         return false
@@ -235,6 +235,11 @@ final class SpaceSystem {
 
     func isCurrent(_ space: DesktopSpace) -> Bool {
         readSpaces()?.contains { $0.id == space.id && $0.isActive } == true
+    }
+
+    func isTransitioning(on displayID: String) -> Bool {
+        guard let connection else { return false }
+        return isAnimating?(connection, displayID as CFString) == true
     }
 
     private func fullScreenWindows(in row: [String: Any]) -> Set<CGWindowID> {

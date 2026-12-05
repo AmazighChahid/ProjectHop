@@ -38,19 +38,21 @@ final class NativeSwitcher: NSObject, NSSearchFieldDelegate {
     private let preferences: UserDefaults
     private let navigationHintPreference = "hasSeenProjectNavigationHint.v1"
     private let activate: (SpaceWindow) -> Void
+    private let projectMode: () -> (enabled: Bool, active: UUID?)
+    private let activateProject: (UUID?) -> Void
     private let report: (String) -> Void
     private let organize: (CGRect?) -> Void
     private var panel: Panel?
     private let backdrop = NSVisualEffectView()
     private var host: NSView?
     private var projectBadge: ProjectBadge?
+    private var projectChoices: ProjectChoiceBar?
     private var searchButton: NSButton?
     private var searchField: NSSearchField?
     private var navigationHint: NSGlassEffectView?
     private var removeBadges: [RemoveBadge] = []
     private var searching = false
     private var scrollDistance = CGPoint.zero
-    private var scrollHandled = false
     private var emptyLabel: NSTextField?
     private var renderer: GELayerRenderer?
     private var entries: [SpaceWindow] = []
@@ -65,10 +67,13 @@ final class NativeSwitcher: NSObject, NSSearchFieldDelegate {
     private var lastPointerLocation: CGPoint?
 
     init(store: GroupStore, preferences: UserDefaults, activate: @escaping (SpaceWindow) -> Void,
+         projectMode: @escaping () -> (enabled: Bool, active: UUID?), activateProject: @escaping (UUID?) -> Void,
          report: @escaping (String) -> Void, organize: @escaping (CGRect?) -> Void) {
         self.store = store
         self.preferences = preferences
         self.activate = activate
+        self.projectMode = projectMode
+        self.activateProject = activateProject
         self.report = report
         self.organize = organize
     }
@@ -80,7 +85,9 @@ final class NativeSwitcher: NSObject, NSSearchFieldDelegate {
             confirmOnRelease = true
         } else {
             store.refresh(includeWindows: true)
-            prioritizeForeground(adjustFilter: true)
+            let active = projectMode().active
+            if let active { filter = .project(active) }
+            prioritizeForeground(adjustFilter: active == nil)
             selected = 0
             guard present() else { return }
         }
@@ -99,8 +106,9 @@ final class NativeSwitcher: NSObject, NSSearchFieldDelegate {
     func show(filter: Filter? = nil) -> Bool {
         dismiss()
         store.refresh(includeWindows: true)
-        self.filter = filter ?? preferredProject()
-        prioritizeForeground(adjustFilter: filter == nil)
+        let active = projectMode().active
+        self.filter = filter ?? active.map(Filter.project) ?? preferredProject()
+        prioritizeForeground(adjustFilter: filter == nil && active == nil)
         selected = 0
         return present()
     }
@@ -141,6 +149,10 @@ final class NativeSwitcher: NSObject, NSSearchFieldDelegate {
     }
 
     var isVisible: Bool { panel?.isVisible == true }
+
+    func refreshProjectChoices() {
+        if isVisible { _ = present() }
+    }
 
     var selectedWindow: SpaceWindow? { entries.indices.contains(selected) ? entries[selected] : nil }
 
@@ -235,7 +247,9 @@ final class NativeSwitcher: NSObject, NSSearchFieldDelegate {
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         guard let screen else { return false }
         let width = min(screen.visibleFrame.width - 24, 1500)
-        let height = 226 + ProjectBadge.height + 12
+        let mode = projectMode()
+        let showChoices = mode.enabled && !searching && !store.groups.isEmpty
+        let height = 226 + ProjectBadge.height + 12 + (showChoices ? ProjectChoiceBar.height + 4 : 0)
         let firstPresentation = !preferences.bool(forKey: navigationHintPreference)
         let hintGap: CGFloat = 12
         let canvasSize = CGSize(width: width - 64, height: 226)
@@ -294,6 +308,23 @@ final class NativeSwitcher: NSObject, NSSearchFieldDelegate {
 
         projectBadge.isHidden = searching
         projectBadge.display(title: title(for: filter), above: bezel)
+        projectChoices?.removeFromSuperview()
+        projectChoices = nil
+        if showChoices {
+            let projects = store.groups
+            let active = projects.firstIndex { $0.id == mode.active }.map { $0 + 1 } ?? 0
+            let preview = projects.firstIndex { filter == .project($0.id) }.map { $0 + 1 }
+            let frame = NSRect(x: 16, y: projectBadge.frame.maxY + 4,
+                               width: width - 32, height: ProjectChoiceBar.height)
+            let choices = ProjectChoiceBar(frame: frame, names: projects.map(\.name), active: active, preview: preview) { [weak self] index in
+                guard let self else { return }
+                let project = index == 0 ? nil : projects[index - 1].id
+                self.dismiss()
+                self.activateProject(project)
+            }
+            content.addSubview(choices)
+            projectChoices = choices
+        }
         searchButton.isHidden = searching
         searchButton.frame = CGRect(x: bezel.maxX + 7, y: bezel.midY - 17, width: 34, height: 34)
         searchField.isHidden = !searching
@@ -471,8 +502,8 @@ final class NativeSwitcher: NSObject, NSSearchFieldDelegate {
             move(direction)
             if releaseTimer != nil { confirmOnRelease = true }
         case let .project(direction):
-            confirmOnRelease = false
-            selectedByHover = false
+            cancelRelease()
+            lastPointerLocation = NSEvent.mouseLocation
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.isVisible, !self.searching else { return }
                 self.cycleFilter(direction)
@@ -482,11 +513,14 @@ final class NativeSwitcher: NSObject, NSSearchFieldDelegate {
 
     private func resetScroll() {
         scrollDistance = .zero
-        scrollHandled = false
     }
 
     func handleScroll(delta: CGPoint, phase: NSEvent.Phase, momentum: Bool) -> Bool {
-        guard panel?.isVisible == true, panel?.isKeyWindow == true, !searching else { return false }
+        guard let panel, panel.isVisible, !searching else { return false }
+        if abs(delta.x) > abs(delta.y),
+           projectChoices?.frame.contains(panel.convertPoint(fromScreen: NSEvent.mouseLocation)) == true {
+            return false
+        }
         if momentum { return true }
 
         if phase == .began || phase == .mayBegin { resetScroll() }
@@ -496,17 +530,21 @@ final class NativeSwitcher: NSObject, NSSearchFieldDelegate {
         }
         let x = delta.x
         let y = delta.y
+        let vertical: CGFloat
         if phase.isEmpty {
             guard abs(y) > abs(x) else { return false }
+            vertical = y
         } else {
-            guard !scrollHandled else { return true }
             scrollDistance.x += x
             scrollDistance.y += y
             guard max(abs(scrollDistance.x), abs(scrollDistance.y)) >= 22 else { return true }
-            scrollHandled = true
-            guard abs(scrollDistance.y) > abs(scrollDistance.x) else { return true }
+            guard abs(scrollDistance.y) > abs(scrollDistance.x) else {
+                resetScroll()
+                return true
+            }
+            vertical = scrollDistance.y
+            scrollDistance = CGPoint(x: 0, y: vertical.truncatingRemainder(dividingBy: 22))
         }
-        let vertical = phase.isEmpty ? y : scrollDistance.y
         navigate(.project(vertical > 0 ? -1 : 1))
         return true
     }
@@ -580,6 +618,7 @@ final class NativeSwitcher: NSObject, NSSearchFieldDelegate {
 
     private func overControl(_ point: CGPoint) -> Bool {
         if projectBadge?.contains(point) == true { return true }
+        if projectChoices?.frame.contains(point) == true { return true }
         if let hint = navigationHint, !hint.isHidden, hint.frame.contains(point) { return true }
         let controls: [NSControl?] = [searchButton, searchField]
         if controls.compactMap({ $0 }).contains(where: { !$0.isHidden && $0.frame.contains(point) }) {

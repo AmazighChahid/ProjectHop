@@ -57,12 +57,13 @@ enum WindowFocus {
     static func raise(pid: pid_t, id: CGWindowID, minimized: Bool) -> Result {
         guard isTrusted else { return .notAuthorized }
         guard let getID = getWindowID else { return .unavailable }
-        let application = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(application, 0.4)
-        guard let window = elements(of: application).first(where: { windowID($0, getID) == id }) else {
+        let key = WindowKey(pid: pid, id: id)
+        guard let window = resolveWindow(key, getID: getID) else {
             return .missingWindow
         }
-        remember(window, for: WindowKey(pid: pid, id: id))
+        let application = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(application, 0.4)
+        remember(window, for: key)
         if minimized {
             _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         }
@@ -114,6 +115,58 @@ enum WindowFocus {
         let button = unsafeDowncast(value, to: AXUIElement.self)
         AXUIElementSetMessagingTimeout(button, 0.5)
         return AXUIElementPerformAction(button, kAXPressAction as CFString)
+    }
+
+    struct FullScreenWindow: @unchecked Sendable {
+        enum Change: Sendable {
+            case requested, alreadyInState, unavailable
+        }
+
+        fileprivate let element: AXUIElement
+        private static let attribute = "AXFullScreen"
+
+        var isFullScreen: Bool? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, Self.attribute as CFString, &value) == .success else { return nil }
+            return value as? Bool
+        }
+
+        func request(_ enabled: Bool, matching id: CGWindowID) -> Change {
+            guard currentID() == id, let fullScreen = isFullScreen else { return .unavailable }
+            if fullScreen == enabled { return .alreadyInState }
+            let result = AXUIElementSetAttributeValue(element, Self.attribute as CFString,
+                                                       enabled ? kCFBooleanTrue : kCFBooleanFalse)
+            return result == .success || result == .cannotComplete ? .requested : .unavailable
+        }
+
+        func currentID() -> CGWindowID? {
+            guard let getID = WindowFocus.getWindowID else { return nil }
+            return WindowFocus.windowID(element, getID)
+        }
+
+        func enterUsingButton(matching id: CGWindowID) -> Bool {
+            guard currentID() == id, isFullScreen == false, let getID = WindowFocus.getWindowID else { return false }
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXFullScreenButtonAttribute as CFString, &value) == .success,
+                  let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
+            let button = unsafeDowncast(value, to: AXUIElement.self)
+            AXUIElementSetMessagingTimeout(button, 0.25)
+            var owner: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(button, kAXWindowAttribute as CFString, &owner) == .success,
+                  let owner, CFGetTypeID(owner) == AXUIElementGetTypeID(),
+                  WindowFocus.windowID(unsafeDowncast(owner, to: AXUIElement.self), getID) == id,
+                  currentID() == id, isFullScreen == false else { return false }
+            let result = AXUIElementPerformAction(button, kAXPressAction as CFString)
+            return result == .success || result == .cannotComplete
+        }
+    }
+
+    static func fullScreenWindow(for window: SpaceWindow) -> FullScreenWindow? {
+        guard isTrusted, let getID = getWindowID,
+              let element = resolveWindow(WindowKey(pid: window.ownerPID, id: window.id), getID: getID) else { return nil }
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        let handle = FullScreenWindow(element: element)
+        return handle.isFullScreen == true ? handle : nil
     }
 
     private static func resolveWindow(_ key: WindowKey, getID: GetID) -> AXUIElement? {
@@ -173,6 +226,16 @@ enum WindowFocus {
 
     static func frontVisibleWindowID(pid: pid_t) -> CGWindowID? {
         visibleWindowIDs(pid: pid).first
+    }
+
+    @concurrent
+    static func confirmsFrontWindow(pid: pid_t, among ids: Set<CGWindowID>) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        let visible = visibleWindowIDs(pid: pid)
+        guard let front = visible.first, ids.contains(front) else { return false }
+        // Accessibility can still report the window on the previous Space after a switch.
+        if let focused = focusedWindowID(pid: pid), focused != front, visible.contains(focused) { return false }
+        return true
     }
 
     static func isWindowVisible(pid: pid_t, id: CGWindowID) -> Bool {

@@ -22,6 +22,8 @@ final class SideDockController: NSObject {
     private let windowLabel = DockWindowLabel()
     private let store: GroupStore
     private let activate: (SpaceWindow) -> Void
+    private let projectMode: () -> (enabled: Bool, active: UUID?)
+    private let activateProject: (UUID?) -> Void
     private let authorize: () -> Void
     private let canReveal: () -> Bool
     private var windowFilter = WindowFilter.all
@@ -44,9 +46,12 @@ final class SideDockController: NSObject {
     var isBusy: Bool { isNamingProject || draggedWindowKey != nil }
 
     init(store: GroupStore, activate: @escaping (SpaceWindow) -> Void,
+         projectMode: @escaping () -> (enabled: Bool, active: UUID?), activateProject: @escaping (UUID?) -> Void,
          authorize: @escaping () -> Void, canReveal: @escaping () -> Bool) {
         self.store = store
         self.activate = activate
+        self.projectMode = projectMode
+        self.activateProject = activateProject
         self.authorize = authorize
         self.canReveal = canReveal
         super.init()
@@ -230,6 +235,11 @@ final class SideDockController: NSObject {
         }
     }
 
+    func refreshProjectChoices() {
+        guard dockFrame != nil, let screen = panel.screen else { return }
+        renderDock(on: screen)
+    }
+
     private func animateCarousel(from previous: DockIconPage, to page: DockIconPage, direction: Int, frame: NSRect) {
         let duration = PanelMotion.slideDuration
         let generation = transition
@@ -311,9 +321,14 @@ final class SideDockController: NSObject {
             self?.toggleProjects()
         })
         let selectedProject = projects.firstIndex { windowFilter == .project($0.id) }
+        let mode = projectMode()
+        let activeProject = projects.firstIndex { $0.id == mode.active }
+        let chooseAll: (() -> Void)? = mode.enabled ? { [weak self] in self?.selectFilter(.all, activate: true) } : nil
         return DockIconPage(available: available, projectName: filterName ?? "Toutes les fenêtres",
-                            projectNames: projects.map(\.name), selectedProject: selectedProject, header: header, controls: controls, sections: sections,
-                            selectProject: { [weak self] index in self?.selectFilter(.project(projects[index].id)) },
+                            projectNames: projects.map(\.name), selectedProject: selectedProject, activeProject: activeProject,
+                            header: header, controls: controls, sections: sections,
+                            selectProject: { [weak self] index in self?.selectFilter(.project(projects[index].id), activate: true) },
+                            chooseAll: chooseAll,
                             createProject: windowFilter == .all ? { [weak self] in self?.createProject() } : nil,
                             dropWindow: { [weak self] key, project in
                                 self?.moveWindow(key, to: project.map(WindowFilter.project) ?? .unassigned) ?? false
@@ -389,7 +404,7 @@ final class SideDockController: NSObject {
             })
         }
         var row = DockListRow(title: title, image: image, selected: windowFilter == filter, action: { [weak self] in
-            self?.selectFilter(filter)
+            self?.selectFilter(filter, activate: true)
         })
         if case let .project(id) = filter {
             row.deleteProject = { [weak self] in self?.deleteProject(id) }
@@ -406,7 +421,7 @@ final class SideDockController: NSObject {
         renderDock(on: screen)
     }
 
-    private func selectFilter(_ filter: WindowFilter, direction: Int? = nil) {
+    private func selectFilter(_ filter: WindowFilter, direction: Int? = nil, activate: Bool = false) {
         guard let screen = panel.screen, dockFrame != nil else { return }
         if let pickerRegion = picker.hoverRegion {
             selectionRegion = pickerRegion
@@ -414,7 +429,17 @@ final class SideDockController: NSObject {
             selectionRegion = hoverRegion
         }
         picker.close(animated: PanelMotion.isEnabled)
-        guard windowFilter != filter else { return }
+        if activate {
+            switch filter {
+            case .all: activateProject(nil)
+            case let .project(id): activateProject(id)
+            case .unassigned: break
+            }
+        }
+        guard windowFilter != filter else {
+            if activate, projectMode().enabled { renderDock(on: screen) }
+            return
+        }
         let filters = availableFilters
         let current = filters.firstIndex(of: windowFilter) ?? 0
         let destination = filters.firstIndex(of: filter) ?? 0

@@ -41,14 +41,22 @@ final class GroupBarApp: NSObject, NSApplicationDelegate {
     private let system = SpaceSystem()
     private let setupPreference = "firstLaunchSetup.v1"
     private let sideDockPreference = "sideDockEnabled.v1"
+    private let projectFocusPreference = "hideAppsOutsideProject.v1"
     private let automaticNamingPreference = "localAutomaticWindowNaming.v1"
     private let focusLog = Logger(subsystem: "fr.groupesespaces.v2", category: "WindowFocus")
     private let verification: URL?
     private let verificationDomain: String?
     private let preferences: UserDefaults
+    private lazy var projectAppVisibility = ProjectAppVisibility(system: system, store: store)
+    private var activeProject: UUID?
+    private var isQuitting = false
     private lazy var store = GroupStore(system: system, defaults: preferences, importSideDock: verification == nil)
     private lazy var nativeSwitcher = NativeSwitcher(store: store, preferences: preferences, activate: { [weak self] window in
         self?.openWindow(window)
+    }, projectMode: { [weak self] in
+        self?.projectMode ?? (false, nil)
+    }, activateProject: { [weak self] in
+        self?.activateProject($0)
     }, report: { [weak self] message in
         self?.store.message = message
         self?.showBar()
@@ -58,16 +66,19 @@ final class GroupBarApp: NSObject, NSApplicationDelegate {
     private lazy var sideDock = SideDockController(
         store: store,
         activate: { [weak self] in self?.openWindow($0) },
+        projectMode: { [weak self] in self?.projectMode ?? (false, nil) },
+        activateProject: { [weak self] in self?.activateProject($0) },
         authorize: { [weak self] in self?.authorizeWindows() },
         canReveal: { [weak self] in
             guard let self else { return false }
             return !self.nativeSwitcher.isVisible && self.panel?.isVisible != true
-                && self.setupPanel?.isVisible != true && self.switchTask == nil
+                && self.setupPanel?.isVisible != true && (self.switchTask == nil || self.projectActivationTask != nil)
         }
     )
     private var panel: GroupPanel?
     private var statusItem: NSStatusItem?
     private var namingObservation: AnyCancellable?
+    private var projectObservation: AnyCancellable?
     private var automaticNamingTimer: Timer?
     private var hotkeyTap: CFMachPort?
     private var hotkeySource: CFRunLoopSource?
@@ -78,6 +89,7 @@ final class GroupBarApp: NSObject, NSApplicationDelegate {
     private var outsideMonitor: Any?
     private var escapeMonitor: Any?
     private var switchTask: Task<Void, Never>?
+    private var projectActivationTask: Task<Void, Never>?
     private var closingWindows: Set<String> = []
     private var selectionGeneration = 0
 
@@ -123,6 +135,16 @@ final class GroupBarApp: NSObject, NSApplicationDelegate {
         dock.state = dockEnabled ? .on : .off
         menu.addItem(dock)
         sideDock.setEnabled(dockEnabled)
+        let projectFocus = NSMenuItem(title: "Masquer les apps hors projet",
+                                      action: #selector(toggleProjectFocus(_:)), keyEquivalent: "")
+        projectFocus.target = self
+        projectFocus.state = preferences.bool(forKey: projectFocusPreference) ? .on : .off
+        projectFocus.toolTip = "Clique sur l’icône d’un projet pour masquer les autres apps."
+        menu.addItem(projectFocus)
+        projectObservation = store.$groups.sink { [weak self] groups in
+            guard let self, let activeProject, !groups.contains(where: { $0.id == activeProject }) else { return }
+            activateProject(nil)
+        }
         let accessibility = NSMenuItem(title: "Configurer l’Accessibilité…", action: #selector(authorizeWindows), keyEquivalent: "")
         accessibility.target = self
         menu.addItem(accessibility)
@@ -177,6 +199,19 @@ final class GroupBarApp: NSObject, NSApplicationDelegate {
         if verification == nil { registerHotkey() }
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        isQuitting = true
+        projectActivationTask?.cancel()
+        switchTask?.cancel()
+        guard projectAppVisibility.needsRestoration else { return .terminateNow }
+        projectAppVisibility.restoreAll()
+        Task {
+            await projectAppVisibility.waitForUpdate()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         hideBar()
         switchTask?.cancel()
@@ -204,6 +239,101 @@ final class GroupBarApp: NSObject, NSApplicationDelegate {
         preferences.set(enabled, forKey: sideDockPreference)
         sender.state = enabled ? .on : .off
         sideDock.setEnabled(enabled)
+    }
+
+    @objc private func toggleProjectFocus(_ sender: NSMenuItem) {
+        let enabled = sender.state != .on
+        preferences.set(enabled, forKey: projectFocusPreference)
+        sender.state = enabled ? .on : .off
+        if !enabled {
+            cancelProjectActivation()
+            activeProject = nil
+            projectAppVisibility.restoreAll()
+        }
+        nativeSwitcher.refreshProjectChoices()
+        sideDock.refreshProjectChoices()
+    }
+
+    private var projectMode: (enabled: Bool, active: UUID?) {
+        (preferences.bool(forKey: projectFocusPreference), activeProject)
+    }
+
+    private func activateProject(_ project: UUID?) {
+        guard !isQuitting, projectMode.enabled else { return }
+        let started = CACurrentMediaTime()
+        cancelProjectActivation()
+        switchTask?.cancel()
+        activeProject = nil
+        guard let project else {
+            projectAppVisibility.restoreAll()
+            return
+        }
+        store.refresh(includeWindows: true, includeNames: false)
+        let projectPIDs = Set(store.projectWindows(in: project).map(\.ownerPID))
+        guard !projectPIDs.isEmpty else {
+            projectAppVisibility.restoreAll()
+            return
+        }
+        activeProject = project
+        let willRestoreWindows = projectAppVisibility.revealProject(projectPIDs: projectPIDs)
+        projectActivationTask = Task { [weak self] in
+            guard let self else { return }
+            defer { if !Task.isCancelled { self.projectActivationTask = nil } }
+            await self.projectAppVisibility.waitForUpdate()
+            guard !Task.isCancelled else { return }
+            self.focusLog.notice("Project apps revealed in \(Int((CACurrentMediaTime() - started) * 1000), privacy: .public) ms since project selection")
+            let reachedProject = await self.focusProject(project, refreshWindows: willRestoreWindows)
+            guard !Task.isCancelled else { return }
+            if reachedProject {
+                self.focusLog.notice("Project window visible in \(Int((CACurrentMediaTime() - started) * 1000), privacy: .public) ms since project selection")
+                self.projectAppVisibility.showOnly(projectPIDs: projectPIDs, among: NSWorkspace.shared.runningApplications)
+                await self.projectAppVisibility.waitForUpdate()
+                guard !Task.isCancelled else { return }
+                self.focusLog.notice("Project apps masked in \(Int((CACurrentMediaTime() - started) * 1000), privacy: .public) ms since project selection")
+                if await self.isProjectInFront(self.store.projectWindows(in: project)) { return }
+                if await self.focusProject(project) { return }
+                guard !Task.isCancelled else { return }
+            }
+            self.activeProject = nil
+            self.projectAppVisibility.restoreAll()
+            self.store.message = "Impossible d’afficher une fenêtre du projet."
+            self.nativeSwitcher.refreshProjectChoices()
+            self.sideDock.refreshProjectChoices()
+        }
+    }
+
+    private func focusProject(_ project: UUID, refreshWindows: Bool = true) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if refreshWindows { store.refresh(includeWindows: true, includeNames: false) }
+        let windows = store.projectWindows(in: project)
+        if await isProjectInFront(windows) { return true }
+        guard !Task.isCancelled else { return false }
+        let target = windows.first { !$0.isMinimized && store.location(for: $0)?.isActive == true }
+            ?? windows.first { !$0.isMinimized }
+            ?? windows.first
+        guard let target else { return false }
+        openWindow(target, fromProjectButton: true)
+        await switchTask?.value
+        guard !Task.isCancelled else { return false }
+        return await isProjectInFront(windows)
+    }
+
+    private func isProjectInFront(_ windows: [SpaceWindow]) async -> Bool {
+        guard !Task.isCancelled, let app = NSWorkspace.shared.frontmostApplication, isForeground(app) else { return false }
+        let pid = app.processIdentifier
+        let ids = Set(windows.filter { $0.ownerPID == pid }.map(\.id))
+        guard !ids.isEmpty else { return false }
+        let fullScreen = system.readSpaces()?.filter { $0.kind == .fullScreen && $0.isActive } ?? []
+        if fullScreen.contains(where: { !$0.fullScreenWindowIDs.isDisjoint(with: ids) }) { return true }
+        return await WindowFocus.confirmsFrontWindow(pid: pid, among: ids)
+            && !Task.isCancelled && isForeground(app)
+    }
+
+    private func cancelProjectActivation() {
+        guard let projectActivationTask else { return }
+        projectActivationTask.cancel()
+        self.projectActivationTask = nil
+        switchTask?.cancel()
     }
 
     @objc private func toggleAutomaticNaming(_ sender: NSMenuItem) {
@@ -305,7 +435,7 @@ final class GroupBarApp: NSObject, NSApplicationDelegate {
     }
 
     @objc private func spaceDidChange() {
-        sideDock.dismiss()
+        if !projectAppVisibility.isUpdating, projectActivationTask == nil { sideDock.dismiss() }
         store.refresh(includeWindows: panel?.isVisible == true)
     }
 
@@ -488,51 +618,68 @@ final class GroupBarApp: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func openWindow(_ selected: SpaceWindow) {
+    private func openWindow(_ selected: SpaceWindow, fromProjectButton: Bool = false) {
         let selectedAt = CACurrentMediaTime()
-        store.refresh(includeWindows: true)
+        if !fromProjectButton { store.refresh(includeWindows: true) }
         guard let window = store.windows?.all.first(where: { $0.key == selected.key }) else {
             store.message = "Cette fenêtre a été fermée."
             return
         }
+        if !fromProjectButton { cancelProjectActivation() }
         let space = store.location(for: window)
         let singleWindowApplication = store.windows?.all.contains {
             $0.ownerPID == window.ownerPID && $0.id != window.id
         } == false
         let sandboxed = WindowFocus.isSandboxed
         let useDockSwipe = !singleWindowApplication && !window.isMinimized
-        beginSelection(delay: sandboxed && useDockSwipe ? .zero : .milliseconds(80)) {
+        let swipeFirst = projectMode.enabled
+        let skipDelay = swipeFirst || (sandboxed ? useDockSwipe : fromProjectButton)
+        let delay: Duration = skipDelay ? .zero : .milliseconds(80)
+        beginSelection(delay: delay, keepDock: fromProjectButton) {
             guard let application = NSRunningApplication(processIdentifier: window.ownerPID) else { return }
             if application.isHidden { application.unhide() }
             var usedDockSwipe = false
             if let space, !self.system.isCurrent(space) {
+                let swipe = {
+                    let elapsed = Int((CACurrentMediaTime() - selectedAt) * 1000)
+                    self.focusLog.notice("Dock swipe requested for window \(window.id, privacy: .public) at \(elapsed, privacy: .public) ms since selection")
+                    return await self.system.swipeTo(space)
+                }
+                if swipeFirst { usedDockSwipe = await swipe() }
+                var reachedSpace = usedDockSwipe
+                guard !Task.isCancelled else { return }
                 let changesApplication = NSWorkspace.shared.frontmostApplication?.processIdentifier != window.ownerPID
                 let usingAppSwitcherMode = singleWindowApplication && changesApplication
-                var reachedSpace = false
-                if WindowFocus.isTrusted, !window.isMinimized, !sandboxed || usingAppSwitcherMode {
+                if !reachedSpace, WindowFocus.isTrusted, !window.isMinimized, !sandboxed || usingAppSwitcherMode {
                     var requested = changesApplication && self.system.requestActivation(
                         pid: window.ownerPID, windowID: window.id, usingAppSwitcherMode: usingAppSwitcherMode
                     )
+                    var idleTimeout = Duration.milliseconds(650)
                     if !usingAppSwitcherMode {
                         let result = await WindowFocus.raiseForSpaceTransition(pid: window.ownerPID, id: window.id)
                         guard !Task.isCancelled else { return }
                         self.focusLog.notice("AXRaise before switching to space \(space.windowServerID, privacy: .public), window \(window.id, privacy: .public): \(result.rawValue, privacy: .public)")
                         requested = requested || result == .success
+                        if fromProjectButton, !sandboxed, space.kind == .desktop, result != .success {
+                            idleTimeout = .milliseconds(120)
+                        }
                     }
                     if requested {
-                        reachedSpace = await self.system.waitForSpaceTransition(to: space)
+                        reachedSpace = await self.system.waitForSpaceTransition(to: space, idleTimeout: idleTimeout)
                     }
                 }
                 guard !Task.isCancelled else { return }
-                if !reachedSpace, useDockSwipe {
-                    let elapsed = Int((CACurrentMediaTime() - selectedAt) * 1000)
-                    self.focusLog.notice("Dock swipe requested for window \(window.id, privacy: .public) at \(elapsed, privacy: .public) ms since selection")
-                    reachedSpace = await self.system.swipeTo(space)
+                if !reachedSpace, !swipeFirst, useDockSwipe || fromProjectButton {
+                    reachedSpace = await swipe()
                     usedDockSwipe = reachedSpace
+                }
+                if !reachedSpace, fromProjectButton, !sandboxed {
+                    reachedSpace = await self.visit(space)
                 }
                 guard !Task.isCancelled else { return }
                 guard reachedSpace else {
                     self.focusLog.notice("Space \(space.windowServerID, privacy: .public) not reached for window \(window.id, privacy: .public)")
+                    if fromProjectButton { self.store.message = "Impossible d’afficher le bureau du projet." }
                     return
                 }
             }
@@ -550,13 +697,18 @@ final class GroupBarApp: NSObject, NSApplicationDelegate {
                 }
                 return
             }
+            if fromProjectButton {
+                _ = self.system.requestActivation(
+                    pid: window.ownerPID, windowID: window.id, usingAppSwitcherMode: singleWindowApplication
+                )
+            }
             if !self.isForeground(application) {
                 NSApp.yieldActivation(to: application)
                 _ = application.activate(from: .current)
             }
             var result = WindowFocus.Result.missingWindow
-            for _ in 0..<3 {
-                try? await Task.sleep(for: .milliseconds(100))
+            for attempt in 0..<(fromProjectButton ? 4 : 3) {
+                if !fromProjectButton || attempt > 0 { try? await Task.sleep(for: .milliseconds(100)) }
                 guard !Task.isCancelled, space.map(self.system.isCurrent) != false else { return }
                 if WindowFocus.isTrusted {
                     result = await Task.detached(priority: .userInitiated) {
@@ -572,9 +724,12 @@ final class GroupBarApp: NSObject, NSApplicationDelegate {
                    WindowFocus.frontVisibleWindowID(pid: window.ownerPID) == window.id {
                     result = .focused
                 }
+                let reachedWindow = fromProjectButton
+                    ? await WindowFocus.confirmsFrontWindow(pid: window.ownerPID, among: [window.id])
+                    : result == .focused && WindowFocus.isWindowVisible(pid: window.ownerPID, id: window.id)
+                guard !Task.isCancelled, space.map(self.system.isCurrent) != false else { return }
                 let rightApplication = self.isForeground(application)
-                if result == .focused && rightApplication
-                    && WindowFocus.isWindowVisible(pid: window.ownerPID, id: window.id) {
+                if reachedWindow && rightApplication {
                     self.focusLog.notice("window \(window.id, privacy: .public) focused")
                     self.store.refresh()
                     return
@@ -625,9 +780,9 @@ final class GroupBarApp: NSObject, NSApplicationDelegate {
             && (application.activationPolicy != .regular || workspace.menuBarOwningApplication?.processIdentifier == pid)
     }
 
-    private func beginSelection(delay: Duration, _ action: @escaping @MainActor () async -> Void) {
+    private func beginSelection(delay: Duration, keepDock: Bool, _ action: @escaping @MainActor () async -> Void) {
         switchTask?.cancel()
-        if verification == nil { sideDock.dismiss() }
+        if verification == nil, !keepDock { sideDock.dismiss() }
         hideBar()
         store.message = nil
         selectionGeneration += 1
@@ -646,7 +801,7 @@ final class GroupBarApp: NSObject, NSApplicationDelegate {
         guard !Task.isCancelled, system.switchTo(space) else { return false }
         for _ in 0..<12 {
             guard !Task.isCancelled else { return false }
-            if system.isCurrent(space) {
+            if system.isCurrent(space), !system.isTransitioning(on: space.displayID) {
                 return true
             }
             try? await Task.sleep(for: .milliseconds(80))

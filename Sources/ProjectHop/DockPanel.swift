@@ -5,7 +5,6 @@ import QuartzCore
 final class DockPanel: NSPanel {
     var changeProject: ((Int) -> Void)?
     private var horizontalDelta: CGFloat = 0
-    private var handledGesture = false
     private var lastWheelSwitch: TimeInterval = -.infinity
 
     override var canBecomeKey: Bool { true }
@@ -28,23 +27,33 @@ final class DockPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .scrollWheel {
-            handleHorizontalScroll(event)
-        } else {
+        guard event.type == .scrollWheel else {
             super.sendEvent(event)
+            return
         }
+        if let contentView {
+            let view = contentView.hitTest(contentView.convert(event.locationInWindow, from: nil))
+            if view is ProjectChoiceBar || view?.enclosingScrollView is ProjectChoiceBar {
+                super.sendEvent(event)
+                return
+            }
+        }
+        handleHorizontalScroll(event)
     }
 
     private func handleHorizontalScroll(_ event: NSEvent) {
         guard let changeProject else { return }
-        if event.phase.contains(.began) || event.phase.contains(.cancelled) || event.phase.contains(.ended) {
+        if event.phase.contains(.began) || event.phase.contains(.mayBegin) {
             horizontalDelta = 0
-            handledGesture = false
+        }
+        if event.phase.contains(.cancelled) || event.phase.contains(.ended) {
+            horizontalDelta = 0
+            return
         }
         let x = event.scrollingDeltaX
         let y = event.scrollingDeltaY
         guard abs(x) > abs(y) else { return }
-        guard event.momentumPhase.isEmpty, !handledGesture else { return }
+        guard event.momentumPhase.isEmpty else { return }
 
         if event.phase.isEmpty {
             let now = CACurrentMediaTime()
@@ -54,8 +63,9 @@ final class DockPanel: NSPanel {
         } else {
             horizontalDelta += x
             if abs(horizontalDelta) >= 6 {
-                handledGesture = true
-                changeProject(horizontalDelta < 0 ? 1 : -1)
+                let direction = horizontalDelta < 0 ? 1 : -1
+                horizontalDelta.formTruncatingRemainder(dividingBy: 6)
+                changeProject(direction)
             }
         }
     }

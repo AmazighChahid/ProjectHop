@@ -56,6 +56,7 @@ final class GroupStore: ObservableObject {
     private var seenWindowIDs: Set<CGWindowID>?
     private var pendingWindowIDs: Set<CGWindowID> = []
     private var automaticNamingTask: Task<Void, Never>?
+    private var suspendedFullScreenWindows: [String: (window: SpaceWindow, space: SpaceReference)] = [:]
     private let storageKey = "spaceGroups.v1"
     private let windowGroupKey = "windowGroups.v1"
     private let windowOrderKey = "windowOrder.v1"
@@ -81,7 +82,7 @@ final class GroupStore: ObservableObject {
         refresh()
     }
 
-    func refresh(includeWindows: Bool = false) {
+    func refresh(includeWindows: Bool = false, includeNames: Bool = true) {
         guard let current = system.readSpaces(), !current.isEmpty else {
             spaces = []
             windows = nil
@@ -91,10 +92,19 @@ final class GroupStore: ObservableObject {
         if message == "macOS ne renvoie aucun espace pour le moment." { message = nil }
         if spaces != current { spaces = current }
         if includeWindows {
-            let catalog = inventory.read(in: current)
+            var catalog = inventory.read(in: current)
+            if !suspendedFullScreenWindows.isEmpty, let catalogWindows = catalog?.all {
+                let listed = Set(catalogWindows.map(\.key))
+                // WindowServer can omit an app's hidden window after it leaves its full-screen Space.
+                catalog?.unplaced += suspendedFullScreenWindows.values.map(\.window).filter {
+                    !listed.contains($0.key) && NSRunningApplication(processIdentifier: $0.ownerPID) != nil
+                }
+            }
             if windows != catalog { windows = catalog }
-            let names = WindowNames.read(for: catalog?.all ?? [])
-            if windowNames != names { windowNames = names }
+            if includeNames {
+                let names = WindowNames.read(for: catalog?.all ?? [])
+                if windowNames != names { windowNames = names }
+            }
         }
         var updated = groups
         for index in updated.indices {
@@ -120,7 +130,8 @@ final class GroupStore: ObservableObject {
 
     func liveSpace(for member: SpaceReference) -> DesktopSpace? {
         if let exact = spaces.first(where: { $0.reference.id == member.id }) { return exact }
-        guard member.kind == .fullScreen, let app = member.bundleID else { return nil }
+        guard member.kind == .fullScreen, let app = member.bundleID,
+              !suspendedFullScreenWindows.values.contains(where: { $0.space.id == member.id }) else { return nil }
         let claimed = groups.flatMap(\.members).filter { $0.bundleID == app }
         let candidates = spaces.filter { $0.kind == .fullScreen && $0.bundleID == app }
         return claimed.count == 1 && candidates.count == 1 ? candidates.first : nil
@@ -155,6 +166,26 @@ final class GroupStore: ObservableObject {
         windowsByProject(for: [group])[0]
     }
 
+    func suspendFullScreenSpace(_ space: DesktopSpace, for window: SpaceWindow) {
+        suspendedFullScreenWindows[window.key] = (window, space.reference)
+    }
+
+    func finishFullScreenRestore(for window: SpaceWindow, in space: DesktopSpace? = nil) {
+        guard let original = suspendedFullScreenWindows.removeValue(forKey: window.key)?.space,
+              let restored = space?.reference, restored.id != original.id else { return }
+        var updated = groups
+        for index in updated.indices {
+            for member in updated[index].members.indices where updated[index].members[member].id == original.id {
+                updated[index].members[member] = restored
+                if updated[index].lastVisited == original.id { updated[index].lastVisited = restored.id }
+            }
+        }
+        if zip(groups, updated).contains(where: { $0.members != $1.members }) {
+            groups = updated
+            save()
+        }
+    }
+
     func windowsByProject(for projects: [UUID?]) -> [[SpaceWindow]] {
         let spaceGroups = Dictionary(
             groups.flatMap { project in
@@ -173,9 +204,16 @@ final class GroupStore: ObservableObject {
             uniquingKeysWith: { first, _ in first }
         )
         let projectIDs = Set(groups.map(\.id))
+        let suspendedProjects = Dictionary(
+            groups.flatMap { project in project.members.map { ($0.id, project.id) } },
+            uniquingKeysWith: { first, _ in first }
+        )
         let sections = Dictionary(grouping: windows?.all ?? []) { window -> UUID? in
             if let override = windowGroups[window.key] {
                 return UUID(uuidString: override).flatMap { projectIDs.contains($0) ? $0 : nil }
+            }
+            if let original = suspendedFullScreenWindows[window.key]?.space, let project = suspendedProjects[original.id] {
+                return project
             }
             return locations[window.id].flatMap { spaceGroups[$0.id] }
         }

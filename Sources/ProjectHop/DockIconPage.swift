@@ -30,16 +30,16 @@ final class DockIconPage: NSView {
     private let iconSize: CGFloat
     private var windowTiles: [TileButton] = []
 
-    init(available: NSSize, projectName: String, projectNames: [String], selectedProject: Int?,
+    init(available: NSSize, projectName: String, projectNames: [String], selectedProject: Int?, activeProject: Int?,
          header: DockListRow, controls: [DockListRow], sections: [DockWindowSection],
-         selectProject: @escaping (Int) -> Void, createProject: (() -> Void)?,
+         selectProject: @escaping (Int) -> Void, chooseAll: (() -> Void)?, createProject: (() -> Void)?,
          dropWindow: @escaping (String, UUID?) -> Bool, dragStarted: @escaping (String, String, NSRect) -> Void, dragEnded: @escaping () -> Void) {
         let inset: CGFloat = 8
         let headerHeight: CGFloat = 53
         let dividerGap: CGFloat = 5
         let controlHeight: CGFloat = 33
         let leadingGap: CGFloat = 5
-        let footerHeight: CGFloat = projectNames.isEmpty ? 0 : 18
+        let footerHeight: CGFloat = projectNames.isEmpty ? 0 : (chooseAll == nil ? 18 : ProjectChoiceBar.height)
         iconSize = 60
         let pitch: CGFloat = 66
         let columnWidth = iconSize + 23
@@ -47,10 +47,13 @@ final class DockIconPage: NSView {
         let fixedHeight = 2 * inset + headerHeight + dividerGap + footerHeight + windowStart
         let displayedSections = createProject == nil ? sections : sections + [DockWindowSection(createsProject: true, windows: [])]
         let layout = Self.layoutSections(displayedSections, availableHeight: available.height - fixedHeight, pitch: pitch)
-        let gridWidth = CGFloat(layout.columns) * columnWidth
         let maxWidth = max(columnWidth, available.width - 152)
         let visibleColumns = max(1, Int(maxWidth / columnWidth))
-        let railWidth = min(gridWidth, CGFloat(visibleColumns) * columnWidth)
+        let visibleWidth = CGFloat(visibleColumns) * columnWidth
+        let choicesWidth = chooseAll == nil || projectNames.isEmpty ? 0
+            : min(visibleWidth, 2 * inset + ProjectChoiceBar.preferredWidth(for: projectNames))
+        let gridWidth = max(CGFloat(layout.columns) * columnWidth, choicesWidth)
+        let railWidth = min(gridWidth, visibleWidth)
         let height = min(available.height, fixedHeight + layout.height)
         railFrame = NSRect(x: 0, y: 0, width: railWidth, height: height)
         let viewport = NSRect(x: 0, y: inset + footerHeight, width: railWidth,
@@ -119,7 +122,16 @@ final class DockIconPage: NSView {
         addSubview(Self.horizontalStrip(list, in: viewport, offset: gridWidth - railWidth))
         if !projectNames.isEmpty {
             let footer = NSRect(x: inset, y: inset - 2, width: railWidth - 2 * inset, height: footerHeight)
-            addSubview(Self.projectDots(in: footer, names: projectNames, selected: selectedProject, select: selectProject))
+            if let chooseAll {
+                let choices = ProjectChoiceBar(frame: footer, names: projectNames, active: activeProject.map { $0 + 1 } ?? 0,
+                                               preview: selectedProject.map { $0 + 1 }) { index in
+                    if index == 0 { chooseAll() }
+                    else { selectProject(index - 1) }
+                }
+                addSubview(choices)
+            } else {
+                addSubview(Self.projectDots(in: footer, names: projectNames, selected: selectedProject, select: selectProject))
+            }
         }
     }
 
